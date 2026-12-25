@@ -36,6 +36,32 @@
                 android:textAppearance="?attr/textAppearanceBodyLarge"
                 android:layout_marginBottom="24dp" />
 
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/lan_url_layout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/lan_url_hint"
+                app:helperText="@string/lan_url_help"
+                app:endIconMode="clear_text"
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/lan_url_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="textUri"
+                    android:singleLine="true" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/save_lan_url"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:layout_marginBottom="16dp"
+                android:text="@string/save_lan_url"
+                style="@style/Widget.Material3.Button.TonalButton" />
+
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/logout_button"
                 android:layout_width="match_parent"

@@ -2,6 +2,9 @@ package codes.dreaming.cloudmedia.network
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.security.KeyChain
 import android.util.Log
 import okhttp3.Cache
@@ -35,6 +38,8 @@ import javax.net.ssl.X509TrustManager
 private const val TAG = "ApiClient"
 private const val PREFS_NAME = "immich_cloud_media"
 private const val KEY_SERVER_URL = "server_url"
+private const val KEY_LAN_URL = "lan_url"
+private const val KEY_VERSION_ID = "server_version_id"
 private const val KEY_ACCESS_TOKEN = "access_token"
 private const val KEY_API_KEY = "api_key"
 private const val KEY_ACCOUNT_NAME = "account_name"
@@ -47,6 +52,9 @@ object ApiClient {
 
   private lateinit var prefs: SharedPreferences
   @Volatile private lateinit var client: OkHttpClient
+  private lateinit var connectivity: ConnectivityManager
+  private lateinit var probe: OkHttpClient
+  @Volatile private var lanRoute: LanRoute? = null
   private lateinit var keyManager: KeyChainKeyManager
   private lateinit var cache: Cache
   private var initialized = false
@@ -58,6 +66,7 @@ object ApiClient {
 
       val appContext = context.applicationContext
       prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      connectivity = appContext.getSystemService(ConnectivityManager::class.java)
       keyManager = KeyChainKeyManager(appContext)
 
       cache = Cache(File(appContext.cacheDir, "okhttp_api").apply { mkdirs() }, CACHE_SIZE_BYTES)
@@ -69,9 +78,19 @@ object ApiClient {
   fun getClient(): OkHttpClient = client
 
   private fun buildClient(): OkHttpClient {
-    return OkHttpClient.Builder()
+    val builder = OkHttpClient.Builder()
       .clientCertificates(keyManager)
+      .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+      .dispatcher(Dispatcher().apply { maxRequestsPerHost = 32 })
+    // Build the probe before installing cookies, credentials, routing, or the disk cache.
+    probe = builder.build().newBuilder()
+      .followRedirects(false)
+      .callTimeout(2, TimeUnit.SECONDS)
+      .build()
+    lanRoute = savedLanRoute()
+    return builder
       .cookieJar(TokenCookieJar())
+      .addInterceptor { chain -> lanRoute?.intercept(chain) ?: chain.proceed(chain.request()) }
       .addInterceptor { chain ->
         val original = chain.request()
         val builder = original.newBuilder()
@@ -81,19 +100,9 @@ object ApiClient {
         }
         chain.proceed(builder.build())
       }
-      // OkHttp copies these headers onto redirects, so drop them when a redirect leaves the server or drops TLS.
       .addNetworkInterceptor { chain ->
-        val request = chain.request()
-        val server = serverUrl?.toHttpUrlOrNull()
-        val sameHost = request.url.host.equals(server?.host, ignoreCase = true)
-        if (sameHost && (request.url.isHttps || server?.isHttps == false)) {
-          chain.proceed(request)
-        } else {
-          chain.proceed(request.newBuilder().removeHeader("x-api-key").removeHeader("Cookie").build())
-        }
+        chain.proceedWithServerCredentials(serverUrl?.toHttpUrlOrNull(), lanRoute)
       }
-      .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-      .dispatcher(Dispatcher().apply { maxRequestsPerHost = 32 })
       .cache(cache)
       .build()
   }
@@ -110,7 +119,52 @@ object ApiClient {
 
   var serverUrl: String?
     get() = prefs.getString(KEY_SERVER_URL, null)?.trimEnd('/')
-    set(value) = prefs.edit().putString(KEY_SERVER_URL, value?.trimEnd('/')).apply()
+    private set(value) {
+      val url = value?.trimEnd('/')
+      if (url != serverUrl) clearLanUrl()
+      prefs.edit().putString(KEY_SERVER_URL, url).apply()
+    }
+
+  val lanUrl: String? get() = prefs.getString(KEY_LAN_URL, null)
+
+  private fun localNetworkId(): Long? {
+    // On a cold provider start Android can briefly return null even on connected Wi-Fi.
+    val network = connectivity.activeNetwork ?: run {
+      SystemClock.sleep(100)
+      connectivity.activeNetwork ?: return null
+    }
+    val caps = connectivity.getNetworkCapabilities(network) ?: return null
+    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+    return network.networkHandle.takeIf {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+  }
+
+  private fun savedLanRoute(): LanRoute? {
+    val primary = serverUrl?.let(::apiBase) ?: return null
+    val local = lanUrl?.let(::apiBase) ?: return null
+    val versionId = prefs.getString(KEY_VERSION_ID, null) ?: return null
+    return LanRoute(primary, local, versionId, ::localNetworkId, probe)
+  }
+
+  // Fetch once from the primary address at setup. Normal LAN use needs no WAN request.
+  fun fetchServerVersionId(): String? {
+    val base = serverUrl?.let(::apiBase) ?: return null
+    return probe.newBuilder().callTimeout(10, TimeUnit.SECONDS).build().versionIds(base).firstOrNull()
+  }
+
+  fun saveLanUrl(url: String, versionId: String) {
+    prefs.edit().putString(KEY_LAN_URL, url).putString(KEY_VERSION_ID, versionId).apply()
+    lanRoute = savedLanRoute()
+  }
+
+  fun clearLanUrl() {
+    lanRoute = null
+    prefs.edit().remove(KEY_LAN_URL).remove(KEY_VERSION_ID).apply()
+  }
+
+  fun prefersLan(): Boolean = lanRoute?.preferredNetwork() != null
 
   var accountName: String?
     get() = prefs.getString(KEY_ACCOUNT_NAME, null)
@@ -140,6 +194,7 @@ object ApiClient {
   }
 
   fun logout() {
+    clearLanUrl()
     prefs.edit()
       .remove(KEY_ACCESS_TOKEN)
       .remove(KEY_API_KEY)
@@ -348,7 +403,12 @@ object ApiClient {
     // A redirect can lead to another host, so only the configured server gets the certificate.
     override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? {
       val peerHost = (socket as? SSLSocket)?.handshakeSession?.peerHost ?: socket?.inetAddress?.hostName
-      if (peerHost == null || !peerHost.equals(serverUrl?.toHttpUrlOrNull()?.host, ignoreCase = true)) return null
+      if (peerHost == null) return null
+      val primary = serverUrl?.toHttpUrlOrNull()
+      val local = lanRoute?.local
+      val isLocal = local?.isHttps == true && peerHost.equals(local.host, ignoreCase = true) &&
+        socket?.port == local.port && localNetworkId() != null
+      if (!isLocal && !peerHost.equals(primary?.host, ignoreCase = true)) return null
       return certificateAlias?.takeIf { entry(it) != null }
     }
 

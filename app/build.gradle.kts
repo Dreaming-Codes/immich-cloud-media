@@ -49,6 +49,10 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.json:json:20250517")
+
     implementation("androidx.browser:browser:1.10.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.2")
 

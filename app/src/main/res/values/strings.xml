@@ -2,6 +2,15 @@
     <string name="app_name">Immich Cloud Photos</string>
     <string name="login_title">Connect to Immich</string>
     <string name="server_url_hint">Server URL (e.g. https://immich.example.com)</string>
+    <string name="lan_url_hint">Local server URL (optional)</string>
+    <string name="lan_url_help">On Wi-Fi or Ethernet, try this address first. Use HTTPS to protect your credentials and photos. Clear and save to disable.</string>
+    <string name="save_lan_url">Save local address</string>
+    <string name="checking_lan_url">Checking addresses…</string>
+    <string name="lan_url_invalid">Enter a different HTTP or HTTPS server URL without credentials, a query or a fragment.</string>
+    <string name="lan_primary_error">Could not read the version history at your sign-in address. Check that the server is reachable and try again.</string>
+    <string name="lan_url_saved">Saved. Using the local address.</string>
+    <string name="lan_url_unavailable">Saved. Could not verify the local server on this network. Using the sign-in address for now.</string>
+    <string name="lan_url_removed">Local address removed.</string>
     <string name="email_hint">Email</string>
     <string name="password_hint">Password</string>
     <string name="api_key_hint">API Key</string>
