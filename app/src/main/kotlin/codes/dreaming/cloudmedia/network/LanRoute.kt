@@ -23,17 +23,41 @@ internal fun apiBase(url: String): HttpUrl? {
 private fun HttpUrl.sameOrigin(other: HttpUrl) =
   scheme == other.scheme && host == other.host && port == other.port
 
-// OkHttp copies custom headers on redirects. Only send credentials to the selected origin.
+// A primary proxy can upgrade HTTP to HTTPS on a different port on the same host.
+internal fun HttpUrl.permitsPrimary(target: HttpUrl) =
+  host == target.host && (target.isHttps || !isHttps)
+
 internal fun Interceptor.Chain.proceedWithServerCredentials(primary: HttpUrl?, route: LanRoute?): Response {
   val request = request()
   val attempt = request.tag(LanRoute.Attempt::class.java)
-  if (attempt != null && route?.isCurrent(attempt) != true) throw IOException("Local network changed")
-  val server = attempt?.route?.local ?: primary
-  return if (server != null && request.url.sameOrigin(server)) {
+  val allowed = if (attempt != null) {
+    if (route?.isCurrent(attempt) != true) throw IOException("Local network changed")
+    request.url.sameOrigin(route.local)
+  } else {
+    primary?.permitsPrimary(request.url) == true
+  }
+  val response = if (allowed) {
     proceed(request)
   } else {
     proceed(request.newBuilder().removeHeader("x-api-key").removeHeader("Cookie").build())
   }
+  // Also keep cookies from local and redirected responses out of the shared disk cache.
+  return if (attempt != null || !allowed) response.newBuilder().removeHeader("Set-Cookie").build()
+  else response
+}
+
+internal fun OkHttpClient.primaryVersionId(base: HttpUrl): String? {
+  val setup = newBuilder()
+    .followRedirects(true)
+    .addNetworkInterceptor { chain ->
+      val response = chain.proceed(chain.request())
+      val target = response.header("Location")?.let { response.request.url.resolve(it) }
+      if (target != null && !response.request.url.permitsPrimary(target)) {
+        response.newBuilder().removeHeader("Location").build()
+      } else response
+    }
+    .build()
+  return setup.versionIds(base).firstOrNull()
 }
 
 // Immich assigns each version history entry a UUID in the server database. An existing
@@ -63,7 +87,7 @@ internal class LanRoute(
   private val versionId: String,
   private val networkId: () -> Long?,
   private val probe: OkHttpClient,
-) : Interceptor {
+) {
   data class Attempt(val route: LanRoute, val network: Long)
 
   private var checkedNetwork: Long? = null
@@ -71,9 +95,10 @@ internal class LanRoute(
   private var available = false
 
   // A picker page may start dozens of thumbnail requests together. Share one check.
+  fun preferredNetwork(): Long? = networkId()?.let { checkNetwork(it) }
+
   @Synchronized
-  fun preferredNetwork(): Long? {
-    val network = networkId() ?: return null
+  private fun checkNetwork(network: Long): Long? {
     if (network != checkedNetwork || System.nanoTime() - checkedAt >= TimeUnit.SECONDS.toNanos(60)) {
       val matched = versionId in probe.versionIds(local)
       if (networkId() != network) return null
@@ -85,41 +110,29 @@ internal class LanRoute(
   }
 
   @Synchronized
-  private fun failed(network: Long) {
+  fun failed(network: Long) {
     if (network == checkedNetwork) available = false
   }
 
-  override fun intercept(chain: Interceptor.Chain): Response {
-    val request = chain.request()
+  fun localRequest(request: Request): Request? {
     val url = request.url
-    if (!url.sameOrigin(primary) || !url.encodedPath.startsWith(primary.encodedPath)) {
-      return chain.proceed(request)
-    }
+    if (!url.sameOrigin(primary) || !url.encodedPath.startsWith(primary.encodedPath)) return null
     val path = url.encodedPath.removePrefix(primary.encodedPath)
-    if (path.startsWith("auth/") || path.startsWith("oauth/")) return chain.proceed(request)
-    val network = preferredNetwork() ?: return chain.proceed(request)
+    val read = when (request.method) {
+      "GET" -> path.substringBefore('/') in setOf("assets", "albums", "people", "timeline")
+      "POST" -> path == "search/metadata" || path == "search/smart"
+      else -> false
+    }
+    if (!read || request.body?.isOneShot() == true) return null
+    val network = preferredNetwork() ?: return null
     val lanUrl = local.newBuilder()
       .encodedPath(local.encodedPath + path)
       .encodedQuery(url.encodedQuery)
       .build()
-    val lanRequest = request.newBuilder()
+    return request.newBuilder()
       .url(lanUrl)
       .tag(Attempt::class.java, Attempt(this, network))
       .build()
-    // Search uses POST for reads. Never replay a sync acknowledgement or reset.
-    val canRetry = request.method == "GET" || path.startsWith("search/")
-    try {
-      val response = chain.withConnectTimeout(2, TimeUnit.SECONDS).proceed(lanRequest)
-      if (response.code !in 502..504) return response
-      failed(network)
-      if (!canRetry) return response
-      response.close()
-    } catch (e: IOException) {
-      if (chain.call().isCanceled()) throw e
-      failed(network)
-      if (!canRetry) throw e
-    }
-    return chain.proceed(request)
   }
 
   fun isCurrent(attempt: Attempt): Boolean = attempt.route === this && networkId() == attempt.network

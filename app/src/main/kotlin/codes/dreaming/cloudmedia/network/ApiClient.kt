@@ -14,6 +14,7 @@ import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -53,7 +54,10 @@ object ApiClient {
   private lateinit var prefs: SharedPreferences
   @Volatile private lateinit var client: OkHttpClient
   private lateinit var connectivity: ConnectivityManager
-  private lateinit var probe: OkHttpClient
+  private lateinit var primaryProbe: OkHttpClient
+  private val lanProbe = OkHttpClient.Builder().followRedirects(false).callTimeout(2, TimeUnit.SECONDS).build()
+  @Volatile internal lateinit var media: MediaClient
+    private set
   @Volatile private var lanRoute: LanRoute? = null
   private lateinit var keyManager: KeyChainKeyManager
   private lateinit var cache: Cache
@@ -78,33 +82,40 @@ object ApiClient {
   fun getClient(): OkHttpClient = client
 
   private fun buildClient(): OkHttpClient {
+    val credentials = Interceptor { chain ->
+      val builder = chain.request().newBuilder()
+      getApiKey()?.let { builder.header("x-api-key", it) }
+      getAccessToken()?.let {
+        builder.header("Cookie", "immich_access_token=$it; immich_is_authenticated=true")
+      }
+      chain.proceed(builder.build())
+    }
+    val guard = Interceptor { chain ->
+      chain.proceedWithServerCredentials(serverUrl?.toHttpUrlOrNull(), lanRoute)
+    }
     val builder = OkHttpClient.Builder()
       .clientCertificates(keyManager)
       .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
       .dispatcher(Dispatcher().apply { maxRequestsPerHost = 32 })
-    // Build the probe before installing cookies, credentials, routing, or the disk cache.
-    probe = builder.build().newBuilder()
-      .followRedirects(false)
-      .callTimeout(2, TimeUnit.SECONDS)
-      .build()
-    lanRoute = savedLanRoute()
-    return builder
+    primaryProbe = builder.build().newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+    val primary = builder
       .cookieJar(TokenCookieJar())
-      .addInterceptor { chain -> lanRoute?.intercept(chain) ?: chain.proceed(chain.request()) }
-      .addInterceptor { chain ->
-        val original = chain.request()
-        val builder = original.newBuilder()
-        getApiKey()?.let { builder.header("x-api-key", it) }
-        getAccessToken()?.let {
-          builder.header("Cookie", "immich_access_token=$it; immich_is_authenticated=true")
-        }
-        chain.proceed(builder.build())
-      }
-      .addNetworkInterceptor { chain ->
-        chain.proceedWithServerCredentials(serverUrl?.toHttpUrlOrNull(), lanRoute)
-      }
+      .addInterceptor(credentials)
+      .addNetworkInterceptor(guard)
       .cache(cache)
       .build()
+    // The local server never receives the primary client certificate or writes session cookies.
+    val local = lanProbe.newBuilder()
+      .callTimeout(0, TimeUnit.SECONDS)
+      .connectTimeout(2, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .addInterceptor(credentials)
+      .addNetworkInterceptor(guard)
+      .cache(cache)
+      .build()
+    lanRoute = savedLanRoute()
+    media = MediaClient(primary, local) { lanRoute }
+    return primary
   }
 
   // A new SSLContext drops TLS sessions resumed with the previous client certificate.
@@ -145,13 +156,13 @@ object ApiClient {
     val primary = serverUrl?.let(::apiBase) ?: return null
     val local = lanUrl?.let(::apiBase) ?: return null
     val versionId = prefs.getString(KEY_VERSION_ID, null) ?: return null
-    return LanRoute(primary, local, versionId, ::localNetworkId, probe)
+    return LanRoute(primary, local, versionId, ::localNetworkId, lanProbe)
   }
 
   // Fetch once from the primary address at setup. Normal LAN use needs no WAN request.
   fun fetchServerVersionId(): String? {
     val base = serverUrl?.let(::apiBase) ?: return null
-    return probe.newBuilder().callTimeout(10, TimeUnit.SECONDS).build().versionIds(base).firstOrNull()
+    return primaryProbe.primaryVersionId(base)
   }
 
   fun saveLanUrl(url: String, versionId: String) {
@@ -193,6 +204,7 @@ object ApiClient {
     prefs.edit().putString(KEY_API_KEY, key).apply()
   }
 
+  @Synchronized
   fun logout() {
     clearLanUrl()
     prefs.edit()
@@ -403,12 +415,7 @@ object ApiClient {
     // A redirect can lead to another host, so only the configured server gets the certificate.
     override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? {
       val peerHost = (socket as? SSLSocket)?.handshakeSession?.peerHost ?: socket?.inetAddress?.hostName
-      if (peerHost == null) return null
-      val primary = serverUrl?.toHttpUrlOrNull()
-      val local = lanRoute?.local
-      val isLocal = local?.isHttps == true && peerHost.equals(local.host, ignoreCase = true) &&
-        socket?.port == local.port && localNetworkId() != null
-      if (!isLocal && !peerHost.equals(primary?.host, ignoreCase = true)) return null
+      if (peerHost == null || !peerHost.equals(serverUrl?.toHttpUrlOrNull()?.host, ignoreCase = true)) return null
       return certificateAlias?.takeIf { entry(it) != null }
     }
 
@@ -437,15 +444,15 @@ object ApiClient {
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+      if (client.cookieJar !== this || serverUrl?.toHttpUrlOrNull()?.permitsPrimary(url) != true) return
       store.removeAll { existing ->
         cookies.any { it.name == existing.name && it.domain == existing.domain }
       }
       store.addAll(cookies)
 
-      cookies.find { it.name == "immich_access_token" }?.let { cookie ->
-        if (cookie.value.isNotBlank()) {
-          saveAccessToken(cookie.value)
-        }
+      val token = cookies.find { it.name == "immich_access_token" }?.value ?: return
+      synchronized(ApiClient) {
+        if (client.cookieJar === this && token.isNotBlank()) saveAccessToken(token)
       }
     }
 

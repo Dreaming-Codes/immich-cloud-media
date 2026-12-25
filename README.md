@@ -44,6 +44,8 @@ Sign in with your usual remote URL. Under **Local server URL**, enter the LAN ad
 
 On Wi-Fi or Ethernet, the photo picker prefers the local address for browsing, downloads and video playback. It uses your sign-in address on mobile data, on a VPN, or when the local check fails. The app checks again when the network changes and caches the result for up to a minute. It does not need your Wi-Fi name or location permission.
 
+Sign-in and sync requests stay on the primary server. The local connection does not use a client certificate or accept session cookie updates. If your LAN proxy requires a client certificate, the picker will use the primary address instead.
+
 Both addresses must expose Immich's public `/api/server/version-history` endpoint. The app reads an entry ID from the remote address once when you save, then checks for that ID locally before sending an API key or session cookie. This helps avoid connecting to a different Immich installation at the same private IP. **Prefer HTTPS** because the ID is public and HTTP exposes credentials and media to anyone who can intercept the connection.
 
 ## An API key needs six permissions
