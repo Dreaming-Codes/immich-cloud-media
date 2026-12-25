@@ -662,6 +662,7 @@ object ImmichRepository {
         put("page", page)
         put("size", pageSize.coerceIn(1, MAX_SEARCH_PAGE_SIZE))
         put("withExif", true)
+        put("visibility", "timeline")
       }
       val request = Request.Builder()
         .url(url)
