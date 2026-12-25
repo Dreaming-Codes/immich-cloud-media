@@ -3,14 +3,13 @@ package codes.dreaming.cloudmedia.network
 import android.media.MediaDataSource
 import okhttp3.Call
 import okhttp3.HttpUrl
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 
 private const val BLOCK_SIZE = 1024 * 1024
 
 // MediaPlayer reads a few KB at a time, so each request fetches the whole aligned block around the read.
-class HttpRangeDataSource(private val client: OkHttpClient, private val url: HttpUrl) : MediaDataSource() {
+internal class HttpRangeDataSource(private val client: MediaClient, private val url: HttpUrl) : MediaDataSource() {
   private var totalSize = -1L
   private var sizeKnown = false
   private var blockStart = 0L
@@ -49,9 +48,10 @@ class HttpRangeDataSource(private val client: OkHttpClient, private val url: Htt
       .url(url)
       .header("Range", "bytes=$position-${position + BLOCK_SIZE - 1}")
       .build()
-    val newCall = client.newCall(request)
-    call = newCall
-    newCall.execute().use { response ->
+    client.read(request, onCall = {
+      call = it
+      if (closed) it.cancel()
+    }) { response ->
       val body = response.body ?: throw IOException("Empty response for ${url.encodedPath}")
       when (response.code) {
         206 -> {
@@ -59,8 +59,8 @@ class HttpRangeDataSource(private val client: OkHttpClient, private val url: Htt
           if (range.removePrefix("bytes ").substringBefore('-').toLongOrNull() != position) {
             throw IOException("Unexpected Content-Range \"$range\" for offset $position")
           }
-          totalSize = range.substringAfterLast('/').toLongOrNull() ?: -1L
           block = body.bytes()
+          totalSize = range.substringAfterLast('/').toLongOrNull() ?: -1L
         }
         200 -> throw IOException("Server ignored the Range header for ${url.encodedPath}")
         416 -> block = ByteArray(0)

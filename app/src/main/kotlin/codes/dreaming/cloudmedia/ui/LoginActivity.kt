@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import codes.dreaming.cloudmedia.R
 import codes.dreaming.cloudmedia.databinding.ActivityLoginBinding
 import codes.dreaming.cloudmedia.network.ApiClient
+import codes.dreaming.cloudmedia.network.apiBase
 import codes.dreaming.cloudmedia.util.CloudProviderCommand
 import codes.dreaming.cloudmedia.util.ShizukuHelper
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +79,7 @@ class LoginActivity : AppCompatActivity() {
         binding.certificateButton.setOnClickListener { selectCertificate() }
 
         binding.loginButton.setOnClickListener { performLogin() }
+        binding.saveLanUrl.setOnClickListener { saveLanUrl() }
         binding.logoutButton.setOnClickListener { performLogout() }
 
         val enableCommand = CloudProviderCommand.enable.joinToString("\n") { "adb shell $it" }
@@ -228,6 +230,8 @@ class LoginActivity : AppCompatActivity() {
         if (ApiClient.isLoggedIn) {
             binding.loginForm.visibility = View.GONE
             binding.connectedContainer.visibility = View.VISIBLE
+            binding.lanUrlInput.setText(ApiClient.lanUrl)
+            binding.lanUrlLayout.error = null
             binding.connectedText.text = getString(R.string.connected_as, ApiClient.accountName ?: ApiClient.serverUrl)
         } else {
             binding.loginForm.visibility = View.VISIBLE
@@ -295,6 +299,41 @@ class LoginActivity : AppCompatActivity() {
                 onSuccess = { updateUiState() },
                 onFailure = { e -> showError(getString(R.string.login_error, e.message)) }
             )
+        }
+    }
+
+    private fun saveLanUrl() {
+        val url = binding.lanUrlInput.text.toString().trim()
+        binding.lanUrlLayout.error = null
+        if (url.isEmpty()) {
+            ApiClient.clearLanUrl()
+            Toast.makeText(this, R.string.lan_url_removed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val base = apiBase(url)
+        if (base == null || base == ApiClient.serverUrl?.let(::apiBase)) {
+            binding.lanUrlLayout.error = getString(R.string.lan_url_invalid)
+            return
+        }
+
+        lifecycleScope.launch {
+            binding.saveLanUrl.isEnabled = false
+            binding.lanUrlLayout.isEnabled = false
+            binding.logoutButton.isEnabled = false
+            binding.saveLanUrl.setText(R.string.checking_lan_url)
+            val versionId = withContext(Dispatchers.IO) { ApiClient.fetchServerVersionId() }
+            if (versionId == null) {
+                binding.lanUrlLayout.error = getString(R.string.lan_primary_error)
+            } else {
+                ApiClient.saveLanUrl(url, versionId)
+                val available = withContext(Dispatchers.IO) { ApiClient.prefersLan() }
+                val status = if (available) R.string.lan_url_saved else R.string.lan_url_unavailable
+                Toast.makeText(this@LoginActivity, status, Toast.LENGTH_LONG).show()
+            }
+            binding.saveLanUrl.setText(R.string.save_lan_url)
+            binding.saveLanUrl.isEnabled = true
+            binding.lanUrlLayout.isEnabled = true
+            binding.logoutButton.isEnabled = true
         }
     }
 

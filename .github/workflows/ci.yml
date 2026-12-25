@@ -24,8 +24,8 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5.0.2
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug
+      - name: Run unit tests and build debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug
 
       - uses: actions/upload-artifact@v7.0.0
         with:

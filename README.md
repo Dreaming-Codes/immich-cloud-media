@@ -38,6 +38,16 @@ Android 13 needs two commands because the setting moved. The MediaProvider that 
 
 3. Open any app's photo picker. Your Immich library appears as a cloud source.
 
+## Use your NAS over the local network
+
+Sign in with your usual remote URL. Under **Local server URL**, enter the LAN address of the same Immich server, such as `https://nas.home.example.com` or `http://192.168.1.20:2283`, and tap **Save local address**. Clear the field and save to turn this off. Signing out also clears it.
+
+On Wi-Fi or Ethernet, the photo picker prefers the local address for browsing, downloads and video playback. It uses your sign-in address on mobile data, on a VPN, or when the local check fails. The app checks again when the network changes and caches the result for up to a minute. It does not need your Wi-Fi name or location permission.
+
+Sign-in and sync requests stay on the primary server. The local connection does not use a client certificate or accept session cookie updates. If your LAN proxy requires a client certificate, the picker will use the primary address instead.
+
+Both addresses must expose Immich's public `/api/server/version-history` endpoint. The app reads an entry ID from the remote address once when you save, then checks for that ID locally before sending an API key or session cookie. This helps avoid connecting to a different Immich installation at the same private IP. **Prefer HTTPS** because the ID is public and HTTP exposes credentials and media to anyone who can intercept the connection.
+
 ## An API key needs six permissions
 
 If you log in with an API key, give the key these permissions in Immich under **Account Settings** > **API Keys**. Email/password and SSO logins do not use them. Endpoint paths are relative to your server's `/api`.

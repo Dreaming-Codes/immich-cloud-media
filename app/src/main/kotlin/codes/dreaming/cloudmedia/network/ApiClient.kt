@@ -2,6 +2,9 @@ package codes.dreaming.cloudmedia.network
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.security.KeyChain
 import android.util.Log
 import okhttp3.Cache
@@ -11,6 +14,7 @@ import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,6 +39,8 @@ import javax.net.ssl.X509TrustManager
 private const val TAG = "ApiClient"
 private const val PREFS_NAME = "immich_cloud_media"
 private const val KEY_SERVER_URL = "server_url"
+private const val KEY_LAN_URL = "lan_url"
+private const val KEY_VERSION_ID = "server_version_id"
 private const val KEY_ACCESS_TOKEN = "access_token"
 private const val KEY_API_KEY = "api_key"
 private const val KEY_ACCOUNT_NAME = "account_name"
@@ -47,6 +53,12 @@ object ApiClient {
 
   private lateinit var prefs: SharedPreferences
   @Volatile private lateinit var client: OkHttpClient
+  private lateinit var connectivity: ConnectivityManager
+  private lateinit var primaryProbe: OkHttpClient
+  private val lanProbe = OkHttpClient.Builder().followRedirects(false).callTimeout(2, TimeUnit.SECONDS).build()
+  @Volatile internal lateinit var media: MediaClient
+    private set
+  @Volatile private var lanRoute: LanRoute? = null
   private lateinit var keyManager: KeyChainKeyManager
   private lateinit var cache: Cache
   private var initialized = false
@@ -58,6 +70,7 @@ object ApiClient {
 
       val appContext = context.applicationContext
       prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      connectivity = appContext.getSystemService(ConnectivityManager::class.java)
       keyManager = KeyChainKeyManager(appContext)
 
       cache = Cache(File(appContext.cacheDir, "okhttp_api").apply { mkdirs() }, CACHE_SIZE_BYTES)
@@ -69,33 +82,40 @@ object ApiClient {
   fun getClient(): OkHttpClient = client
 
   private fun buildClient(): OkHttpClient {
-    return OkHttpClient.Builder()
+    val credentials = Interceptor { chain ->
+      val builder = chain.request().newBuilder()
+      getApiKey()?.let { builder.header("x-api-key", it) }
+      getAccessToken()?.let {
+        builder.header("Cookie", "immich_access_token=$it; immich_is_authenticated=true")
+      }
+      chain.proceed(builder.build())
+    }
+    val guard = Interceptor { chain ->
+      chain.proceedWithServerCredentials(serverUrl?.toHttpUrlOrNull(), lanRoute)
+    }
+    val builder = OkHttpClient.Builder()
       .clientCertificates(keyManager)
-      .cookieJar(TokenCookieJar())
-      .addInterceptor { chain ->
-        val original = chain.request()
-        val builder = original.newBuilder()
-        getApiKey()?.let { builder.header("x-api-key", it) }
-        getAccessToken()?.let {
-          builder.header("Cookie", "immich_access_token=$it; immich_is_authenticated=true")
-        }
-        chain.proceed(builder.build())
-      }
-      // OkHttp copies these headers onto redirects, so drop them when a redirect leaves the server or drops TLS.
-      .addNetworkInterceptor { chain ->
-        val request = chain.request()
-        val server = serverUrl?.toHttpUrlOrNull()
-        val sameHost = request.url.host.equals(server?.host, ignoreCase = true)
-        if (sameHost && (request.url.isHttps || server?.isHttps == false)) {
-          chain.proceed(request)
-        } else {
-          chain.proceed(request.newBuilder().removeHeader("x-api-key").removeHeader("Cookie").build())
-        }
-      }
       .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
       .dispatcher(Dispatcher().apply { maxRequestsPerHost = 32 })
+    primaryProbe = builder.build().newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+    val primary = builder
+      .cookieJar(TokenCookieJar())
+      .addInterceptor(credentials)
+      .addNetworkInterceptor(guard)
       .cache(cache)
       .build()
+    // The local server never receives the primary client certificate or writes session cookies.
+    val local = lanProbe.newBuilder()
+      .callTimeout(0, TimeUnit.SECONDS)
+      .connectTimeout(2, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .addInterceptor(credentials)
+      .addNetworkInterceptor(guard)
+      .cache(cache)
+      .build()
+    lanRoute = savedLanRoute()
+    media = MediaClient(primary, local) { lanRoute }
+    return primary
   }
 
   // A new SSLContext drops TLS sessions resumed with the previous client certificate.
@@ -110,7 +130,52 @@ object ApiClient {
 
   var serverUrl: String?
     get() = prefs.getString(KEY_SERVER_URL, null)?.trimEnd('/')
-    set(value) = prefs.edit().putString(KEY_SERVER_URL, value?.trimEnd('/')).apply()
+    private set(value) {
+      val url = value?.trimEnd('/')
+      if (url != serverUrl) clearLanUrl()
+      prefs.edit().putString(KEY_SERVER_URL, url).apply()
+    }
+
+  val lanUrl: String? get() = prefs.getString(KEY_LAN_URL, null)
+
+  private fun localNetworkId(): Long? {
+    // On a cold provider start Android can briefly return null even on connected Wi-Fi.
+    val network = connectivity.activeNetwork ?: run {
+      SystemClock.sleep(100)
+      connectivity.activeNetwork ?: return null
+    }
+    val caps = connectivity.getNetworkCapabilities(network) ?: return null
+    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+    return network.networkHandle.takeIf {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+  }
+
+  private fun savedLanRoute(): LanRoute? {
+    val primary = serverUrl?.let(::apiBase) ?: return null
+    val local = lanUrl?.let(::apiBase) ?: return null
+    val versionId = prefs.getString(KEY_VERSION_ID, null) ?: return null
+    return LanRoute(primary, local, versionId, ::localNetworkId, lanProbe)
+  }
+
+  // Fetch once from the primary address at setup. Normal LAN use needs no WAN request.
+  fun fetchServerVersionId(): String? {
+    val base = serverUrl?.let(::apiBase) ?: return null
+    return primaryProbe.primaryVersionId(base)
+  }
+
+  fun saveLanUrl(url: String, versionId: String) {
+    prefs.edit().putString(KEY_LAN_URL, url).putString(KEY_VERSION_ID, versionId).apply()
+    lanRoute = savedLanRoute()
+  }
+
+  fun clearLanUrl() {
+    lanRoute = null
+    prefs.edit().remove(KEY_LAN_URL).remove(KEY_VERSION_ID).apply()
+  }
+
+  fun prefersLan(): Boolean = lanRoute?.preferredNetwork() != null
 
   var accountName: String?
     get() = prefs.getString(KEY_ACCOUNT_NAME, null)
@@ -139,7 +204,9 @@ object ApiClient {
     prefs.edit().putString(KEY_API_KEY, key).apply()
   }
 
+  @Synchronized
   fun logout() {
+    clearLanUrl()
     prefs.edit()
       .remove(KEY_ACCESS_TOKEN)
       .remove(KEY_API_KEY)
@@ -377,15 +444,15 @@ object ApiClient {
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+      if (client.cookieJar !== this || serverUrl?.toHttpUrlOrNull()?.permitsPrimary(url) != true) return
       store.removeAll { existing ->
         cookies.any { it.name == existing.name && it.domain == existing.domain }
       }
       store.addAll(cookies)
 
-      cookies.find { it.name == "immich_access_token" }?.let { cookie ->
-        if (cookie.value.isNotBlank()) {
-          saveAccessToken(cookie.value)
-        }
+      val token = cookies.find { it.name == "immich_access_token" }?.value ?: return
+      synchronized(ApiClient) {
+        if (client.cookieJar === this && token.isNotBlank()) saveAccessToken(token)
       }
     }
 

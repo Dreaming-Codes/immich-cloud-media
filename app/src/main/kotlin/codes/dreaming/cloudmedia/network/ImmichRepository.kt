@@ -181,11 +181,7 @@ object ImmichRepository {
     val url = ApiClient.buildUrl("/timeline/buckets")?.newBuilder()
       ?.addQueryParameter("visibility", "timeline")
       ?.build() ?: return false
-    val response = ApiClient.getClient().newCall(Request.Builder().url(url).get().build()).execute()
-    val body = response.use {
-      if (!it.isSuccessful) throw Exception("timeline/buckets HTTP ${it.code}")
-      it.body?.string().orEmpty()
-    }
+    val body = ApiClient.media.readText(Request.Builder().url(url).get().build())
     val fingerprint = body.hashCode()
     if (syncPrefs.getInt("timeline_fingerprint", 0) == fingerprint) return false
     syncPrefs.edit().putInt("timeline_fingerprint", fingerprint).apply()
@@ -233,10 +229,7 @@ object ImmichRepository {
         .url(searchUrl)
         .post(body.toString().toRequestBody("application/json".toMediaType()))
         .build()
-      val json = ApiClient.getClient().newCall(request).execute().use {
-        if (!it.isSuccessful) throw Exception("search/metadata HTTP ${it.code}")
-        JSONObject(it.body?.string() ?: "{}")
-      }
+      val json = JSONObject(ApiClient.media.readText(request))
       val assetsObj = json.getJSONObject("assets")
       val items = assetsObj.getJSONArray("items")
       for (i in 0 until items.length()) {
@@ -305,7 +298,7 @@ object ImmichRepository {
     }
     val request = Request.Builder()
       .url(url)
-      .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+      .post(bodyJson.toString().toRequestBody("application/json".toMediaType()).oneShot())
       .build()
 
     val response = ApiClient.getClient().newCall(request).execute()
@@ -381,7 +374,7 @@ object ImmichRepository {
         }
         val request = Request.Builder()
           .url(url)
-          .post(body.toString().toRequestBody("application/json".toMediaType()))
+          .post(body.toString().toRequestBody("application/json".toMediaType()).oneShot())
           .build()
         val response = ApiClient.getClient().newCall(request).execute()
         if (!response.isSuccessful) {
@@ -420,14 +413,7 @@ object ImmichRepository {
         .url(url)
         .post(body.toString().toRequestBody("application/json".toMediaType()))
         .build()
-      val response = ApiClient.getClient().newCall(request).execute()
-      if (!response.isSuccessful) {
-        Log.e(TAG, "queryAllAssets API failed: ${response.code}")
-        response.close()
-        return QueryResult(emptyList(), null)
-      }
-      val responseBody = response.body?.string() ?: "{}"
-      response.close()
+      val responseBody = ApiClient.media.readText(request)
       val json = JSONObject(responseBody)
       val assetsObj = json.optJSONObject("assets") ?: return QueryResult(emptyList(), null)
       val items = assetsObj.optJSONArray("items") ?: return QueryResult(emptyList(), null)
@@ -492,12 +478,7 @@ object ImmichRepository {
       .url(url)
       .post(body.toString().toRequestBody("application/json".toMediaType()))
       .build()
-    val response = ApiClient.getClient().newCall(request).execute()
-    val responseBody = response.body?.string() ?: "{}"
-    response.close()
-    if (!response.isSuccessful) {
-      throw Exception("search/metadata HTTP ${response.code}")
-    }
+    val responseBody = ApiClient.media.readText(request)
     val assetsObj = JSONObject(responseBody).optJSONObject("assets")
       ?: throw Exception("search/metadata response missing assets")
     val items = assetsObj.optJSONArray("items")
@@ -541,12 +522,7 @@ object ImmichRepository {
   private fun fetchAlbumsOrThrow(): List<ImmichAlbum> {
     val url = ApiClient.buildUrl("/albums") ?: throw Exception("Invalid server URL")
     val request = Request.Builder().url(url).get().build()
-    val response = ApiClient.getClient().newCall(request).execute()
-    val body = response.body?.string() ?: "[]"
-    response.close()
-    if (!response.isSuccessful) {
-      throw Exception("albums HTTP ${response.code}")
-    }
+    val body = ApiClient.media.readText(request)
     val arr = JSONArray(body)
     val albums = mutableListOf<ImmichAlbum>()
     for (i in 0 until arr.length()) {
@@ -588,12 +564,7 @@ object ImmichRepository {
         .addQueryParameter("size", "1000")
         .build()
       val request = Request.Builder().url(url).get().build()
-      val response = ApiClient.getClient().newCall(request).execute()
-      val body = response.body?.string() ?: "{}"
-      response.close()
-      if (!response.isSuccessful) {
-        throw Exception("people HTTP ${response.code}")
-      }
+      val body = ApiClient.media.readText(request)
       val json = JSONObject(body)
       val arr = json.optJSONArray("people") ?: throw Exception("people response missing people[]")
       for (i in 0 until arr.length()) {
@@ -627,13 +598,7 @@ object ImmichRepository {
         .url(url)
         .post(body.toString().toRequestBody("application/json".toMediaType()))
         .build()
-      val response = ApiClient.getClient().newCall(request).execute()
-      if (!response.isSuccessful) {
-        response.close()
-        return QueryResult(emptyList(), null)
-      }
-      val responseBody = response.body?.string() ?: "{}"
-      response.close()
+      val responseBody = ApiClient.media.readText(request)
       val result = JSONObject(responseBody)
       val assetsObj = result.optJSONObject("assets") ?: return QueryResult(emptyList(), null)
       val items = assetsObj.optJSONArray("items") ?: return QueryResult(emptyList(), null)
@@ -668,13 +633,7 @@ object ImmichRepository {
         .url(url)
         .post(body.toString().toRequestBody("application/json".toMediaType()))
         .build()
-      val response = ApiClient.getClient().newCall(request).execute()
-      if (!response.isSuccessful) {
-        response.close()
-        return QueryResult(emptyList(), null)
-      }
-      val responseBody = response.body?.string() ?: "{}"
-      response.close()
+      val responseBody = ApiClient.media.readText(request)
       val result = JSONObject(responseBody)
       val assetsObj = result.optJSONObject("assets") ?: return QueryResult(emptyList(), null)
       val items = assetsObj.optJSONArray("items") ?: return QueryResult(emptyList(), null)
@@ -701,7 +660,7 @@ object ImmichRepository {
   }
 
   fun videoDataSource(assetId: String): MediaDataSource? =
-    ApiClient.buildUrl("/assets/$assetId/video/playback")?.let { HttpRangeDataSource(ApiClient.getClient(), it) }
+    ApiClient.buildUrl("/assets/$assetId/video/playback")?.let { HttpRangeDataSource(ApiClient.media, it) }
 
   fun openMediaStreaming(assetId: String): ParcelFileDescriptor? {
     Log.d(TAG, "openMediaStreaming: assetId=$assetId")
@@ -758,18 +717,14 @@ object ImmichRepository {
 
   private fun downloadToTempFile(request: Request, prefix: String): ParcelFileDescriptor? {
     return try {
-      val response = ApiClient.getClient().newCall(request).execute()
-      if (!response.isSuccessful) {
-        Log.e(TAG, "Download failed: ${response.code} for $prefix url=${request.url.encodedPath}")
-        response.close()
-        return null
-      }
       val tempFile = File.createTempFile(prefix, null, appContext.cacheDir)
-      response.body?.byteStream()?.use { input ->
-        tempFile.outputStream().use { output -> input.copyTo(output, 65536) }
+      try {
+        ApiClient.media.download(request, tempFile)
+        ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
+      } finally {
+        // The open descriptor keeps the file alive until the picker closes it.
+        tempFile.delete()
       }
-      response.close()
-      ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
     } catch (e: Exception) {
       Log.e(TAG, "downloadToTempFile error", e)
       null
