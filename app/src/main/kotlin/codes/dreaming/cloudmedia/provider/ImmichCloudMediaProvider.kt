@@ -89,22 +89,13 @@ class ImmichCloudMediaProvider : CloudMediaProviderCompat() {
 
     val cursor = buildMediaCursor(result)
 
-    val cursorExtras = Bundle()
-    cursorExtras.putString(
-      CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID,
-      ImmichRepository.getMediaCollectionId()
-    )
-    if (result.nextPageToken != null) {
-      cursorExtras.putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, result.nextPageToken)
-    }
     val honoredArgs = arrayListOf(
       CloudMediaProviderContract.EXTRA_PAGE_SIZE,
       CloudMediaProviderContract.EXTRA_PAGE_TOKEN,
       CloudMediaProviderContract.EXTRA_SYNC_GENERATION
     )
     if (albumId != null) honoredArgs.add(CloudMediaProviderContract.EXTRA_ALBUM_ID)
-    cursorExtras.putStringArrayList(ContentResolver.EXTRA_HONORED_ARGS, honoredArgs)
-    cursor.extras = cursorExtras
+    cursor.extras.putStringArrayList(ContentResolver.EXTRA_HONORED_ARGS, honoredArgs)
 
     return cursor
   }
@@ -196,14 +187,7 @@ class ImmichCloudMediaProvider : CloudMediaProviderCompat() {
     val pageSize = extras.getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, 500)
     val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
     val result = ImmichRepository.queryPersonAssets(personId = mediaSetId, pageSize = pageSize, pageToken = pageToken)
-    val cursor = buildMediaCursor(result)
-    val cursorExtras = Bundle()
-    cursorExtras.putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, ImmichRepository.getMediaCollectionId())
-    if (result.nextPageToken != null) {
-      cursorExtras.putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, result.nextPageToken)
-    }
-    cursor.extras = cursorExtras
-    return cursor
+    return buildMediaCursor(result)
   }
 
   @RequiresApi(36)
@@ -232,14 +216,7 @@ class ImmichCloudMediaProvider : CloudMediaProviderCompat() {
     val pageSize = extras.getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, 500)
     val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
     val result = ImmichRepository.queryPersonAssets(personId = suggestedMediaSetId, pageSize = pageSize, pageToken = pageToken)
-    val cursor = buildMediaCursor(result)
-    val cursorExtras = Bundle()
-    cursorExtras.putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, ImmichRepository.getMediaCollectionId())
-    if (result.nextPageToken != null) {
-      cursorExtras.putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, result.nextPageToken)
-    }
-    cursor.extras = cursorExtras
-    return cursor
+    return buildMediaCursor(result)
   }
 
   @RequiresApi(36)
@@ -248,10 +225,10 @@ class ImmichCloudMediaProvider : CloudMediaProviderCompat() {
     extras: Bundle,
     cancellationSignal: CancellationSignal?
   ): Cursor {
-    val result = ImmichRepository.searchAssets(query = searchText, pageSize = 25)
-    val cursor = buildMediaCursor(result)
-    cursor.extras = buildCollectionIdExtras()
-    return cursor
+    val pageSize = extras.getInt(CloudMediaProviderContract.EXTRA_PAGE_SIZE, 100)
+    val pageToken = extras.getString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN)
+    val result = ImmichRepository.searchAssets(query = searchText, pageSize = pageSize, pageToken = pageToken)
+    return buildMediaCursor(result)
   }
 
   @Throws(FileNotFoundException::class)
@@ -308,6 +285,11 @@ class ImmichCloudMediaProvider : CloudMediaProviderCompat() {
         )
       )
     }
+    val extras = buildCollectionIdExtras()
+    if (result.nextPageToken != null) {
+      extras.putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, result.nextPageToken)
+    }
+    cursor.extras = extras
     return cursor
   }
 
